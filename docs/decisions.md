@@ -21,8 +21,9 @@ Consequences / Rejected alternative**.
 ## D2 — Hardcode `getService = 1` and `INTERFACE_TRANSACTION = '_NTF'`
 
 - **Decision:** fixed transaction codes, no DEX lookup at startup.
-- **Context:** both codes are invariant through Android 16/17; resolving them
-  from bytecode would add a scan and a failure mode before binder even starts.
+- **Context:** both codes were verified on Android 16 (SDK 36); Android 17 is
+  expected to keep them but is **not** evidenced here. Resolving them from
+  bytecode would add a scan and a failure mode before binder even starts.
 - **Consequences:** offline `-d` mode needs no boot-time code resolution.
 - **Rejected:** the earlier `resolve_boot_codes()`/`boot_resolved` machinery.
 
@@ -63,6 +64,10 @@ Consequences / Rejected alternative**.
 - **Consequences:** a single pure `exit_for_lookup_errno()` is testable;
   `binder_start()` keeps its own mapping because its `ENOENT` means a missing
   device node, not a missing service.
+- **Known tradeoff:** the markers reuse real errno values (`EBADMSG`, `EBUSY`,
+  `ENODATA`). A `BR_ERROR` payload could in principle collide with one of them,
+  but that would still map to the intended exit code, so no private value range
+  was introduced.
 - **Rejected:** sharing one `exit_for_errno()` across both paths, or treating
   every `EIO` as access/protocol failure.
 
@@ -84,8 +89,11 @@ Consequences / Rejected alternative**.
 - **Context:** the same `$Stub` class can be duplicated across jars; a skipped
   copy may contain the missing constant. A false negative is worse than a
   conservative "inconclusive" result.
-- **Consequences:** callers treat `5`/`6`/`7` uniformly; OEM ROMs should
-  baseline the skip counters. `skipped_unreadable` alone does **not** trigger 7.
+- **Consequences:** in practice a real `adb shell` always has `dirs=1` because
+  `/apex` returns `EACCES`, so **every miss from a shell caller exits 7**.
+  Callers that want 5 or 6 must pass `-j` with explicit paths. Callers should
+  still treat `5`/`6`/`7` uniformly; OEM ROMs should baseline skip counters.
+  `skipped_unreadable` alone does **not** trigger 7.
 - **Rejected:** letting a definitive-looking exit 6 hide an incomplete scan.
 
 ## D9 — ZIP sizes come only from the Central Directory
@@ -109,8 +117,9 @@ Consequences / Rejected alternative**.
   treating them as directories produced `ENOTDIR` and turned every root miss
   into exit 7. Under a shell caller `/apex` genuinely returns `EACCES`, which
   *is* a blind spot and should be counted.
-- **Consequences:** root has `dirs=0`; shell has `dirs=1` and its misses are
-  conservatively exit 7.
+- **Consequences:** root has `dirs=0`; a shell caller has `dirs=1` and therefore
+  gets **exit 7 for every miss**, not 5/6. Use `-j` with explicit paths if that
+  distinction matters.
 - **Rejected:** counting all `opendir()` failures, or ignoring directory
   failures entirely.
 
@@ -135,3 +144,49 @@ Consequences / Rejected alternative**.
   here; §6 line references are explicitly from the pre-move snapshot.
 - **Rejected:** a flat directory with build outputs beside sources, or an ADR
   per trivial change.
+
+## D13 — `SIGALRM` with a 100 ms repeat, not fd polling
+
+- **Decision:** arm a process-lifetime 3 s `SIGALRM` with `SA_RESTART` cleared,
+  plus a 100 ms repeating interval; `timed_out` is checked before each ioctl.
+- **Context:** a synchronous `BINDER_WRITE_READ` to a stopped/frozen target can
+  block forever with no readable event on the binder fd; polling would not
+  interrupt an in-flight ioctl.
+- **Consequences:** the deadline fires even inside a blocking ioctl, and the
+  timer is disarmed before the exit code is chosen to avoid a queued signal.
+- **Rejected:** `poll()`/`select()` on the binder fd, or relying on the kernel
+  to time out.
+
+## D14 — `-j` uses linear lookup and replaces the default scan
+
+- **Decision:** any `-j` argument sets `untrusted = 1`, which switches
+  `find_string`/`find_type` to linear scans; `-j` replaces the default classpath
+  and directory list rather than adding to it.
+- **Context:** `-j` files may be hand-edited (unsorted string/type tables),
+  while system jars are expected to obey DEX sorted-table rules.
+- **Consequences:** correctness on edited files is preserved at the cost of a
+  slower lookup for explicitly supplied files; callers wanting a narrow, fast
+  scan pass `-j`, callers wanting the normal scan omit it.
+- **Rejected:** binary search for `-j` files, or mixing `-j` with defaults.
+
+## D15 — A partial stub never stops the scan
+
+- **Decision:** `R_NO_FIELD` records the first partial stub and continues;
+  only `R_FOUND` short-circuits the scan.
+- **Context:** the same `$Stub` class can appear in several jars; an earlier
+  copy without the constant must not hide a later copy with it.
+- **Consequences:** a found constant wins regardless of earlier partials; if
+  nothing is found and a skip occurred, exit 7 preserves the partial-stub path
+  in its message.
+- **Rejected:** stopping at the first class match with no constant.
+
+## D16 — Reverse-endian DEX is unsupported
+
+- **Decision:** `dex_open()` accepts only `0x12345678`, not AOSP G6's
+  `REVERSE_ENDIAN_CONSTANT` (`0x78563412`).
+- **Context:** no reverse-endian DEX was observed on the tested device; all
+  Android DEXes here are little-endian.
+- **Consequences:** such a file is rejected as a bad dex. Accepting the tag
+  alone would misparse every other 16/32-bit field, so proper support needs
+  endian-aware `rd16()`/`rd32()` throughout.
+- **Rejected:** accepting the tag without endian-aware readers.

@@ -4,6 +4,17 @@ As of December 2026. The device observations below are from one Android 16 /
 SDK 36 / arm64 OEM ROM (Infinix X6873), KernelSU root and a real `adb shell`
 (`uid 2000`, `u:r:shell:s0`). `/dev/binder` → `/dev/binderfs/binder`.
 
+## Build provenance
+
+The device binaries were built from source commit
+`ffaa6188bbd6fbf713aa21bd067ba0b80b10c768` (the 1.0.0 release commit).
+`build/codefetcher64` SHA-256:
+`673168a0e0474414b9461da80d52c5576038f2153f1ce053f4de4895ebd9ff40`.
+Toolchain: Android NDK r30 `30.0.16248370`, Clang 21.0.0 from the locally
+installed `linux-aarch64` prebuilt (a custom HomuHomu833 build, not the stock
+Google `linux-x86_64` package); target `aarch64-linux-android24`. The host
+harness passed **27 test functions** under ASan/UBSan.
+
 ## Host harness
 
 `make test` builds `build/test_codefetcher` under ASan/UBSan and passes. The
@@ -142,6 +153,9 @@ HAL services under `u:r:shell:s0` returned exit 4 with
 `logcat -b all -d` right after the gatekeeper call showed
 `avc: denied { call } for comm="codefetcher64" scontext=u:r:shell:s0
 tcontext=u:r:hal_gatekeeper_default:s0 tclass=binder permissive=0`.
+**Evidence strength is mixed:** this avc line was captured only for gatekeeper;
+the other four HAL services returned the same exit-4 message but no avc line
+was recorded for them individually.
 
 Names returning exit 3 (`keystore`, `gatekeeper`, `vold`, `installd`, `zygote`,
 `apexd`, `dexmanager`) are **not found or denied** — exit 3 cannot distinguish
@@ -157,10 +171,14 @@ denied`). Root previously got a spurious `dirs=1` from
 `scan_apex()`.
 
 `framework.jar` DEXes are stored (`stored=8 inflated=0` for `power`, `6/0` for
-`activity`); other jars contribute 68 inflated entries. File-count differences
-came from scan order, not silent failures: root 216 files, real shell 199,
-`su -Z` shell 182. Root can enumerate `/apex`; the shell gets 17 service jars
-from `SYSTEMSERVERCLASSPATH` instead.
+`activity`); other jars contribute 68 inflated entries. The file-count
+difference is explained by which jars are reachable, not by scan order: the
+`su -Z u:r:shell:s0 2000` run opened 182 files; root opened 216 = 182 + 34 APEX
+service jars that root can enumerate under `/apex`; the real `adb shell` opened
+199 = 182 + 17 jars listed in its `SYSTEMSERVERCLASSPATH` (empty in both `su`
+runs). A sorted diff of the `scan …` lines shows the shell's 199 entries are a
+subset of root's 216, with 17 root-only APEX service jars; no silent file
+failures were involved.
 
 Daemon-like processes (`axeron_server`, `com.transsion.gamespace.app`) have the
 same three classpath variables as the real `adb shell`. A full no-match scan
@@ -173,8 +191,11 @@ Both Soong-built privileged APKs resolved directly with zero skips:
 `AppService.apk` + `-d com.transsion.aiservice.oxygenbus.IAiService getBinder`
 → code `3`; `SecurityCom.apk` +
 `-d android.support.v4.app.INotificationSideChannel cancel` → code `2`.
-Both were `files=1 dex=1 dex(stored=1 inflated=0) skipped(0/0/0 dirs=0)` and
-unstripped/unminified. `.vdex`-stripped and R8-minified APKs remain documented
+Both were `files=1 dex=1 dex(stored=1 inflated=0) skipped(0/0/0 dirs=0)`.
+"Unstripped/unminified" was established with ART `dexdump -h` on each APK:
+`classes*.dex` entries were present, and the target `$Stub` classes with their
+`TRANSACTION_*` static fields were visible — i.e. not `.vdex`-only and not
+R8-inlined. `.vdex`-stripped and R8-minified APKs remain documented
 limitations.
 
 ### Real DEX `041`
@@ -211,10 +232,10 @@ found no new reproducible functional bug, but these are worth recording:
 - **`bfd` cleanup — fixed:** the `main()` wrapper now closes `bfd` after
   `cf_run()` as well as before it, mirroring `reset_seen()`. Harmless in a
   one-shot CLI, cleaner for repeated `cf_main()` calls.
-- **Static analyzer false positives:** `1u << (size*8-1)` at `codefetcher.c:286`
-  is safe because `size = arg+1` with `arg = h>>5` (0–7) and `size > 4` is
-  rejected; `strlen(s)` at `codefetcher.c:596` always receives a validated argv
-  string or a literal. No change made.
+- **Static analyzer false positives:** `1u << (size*8-1)` in the
+  sign-extension branch of `dex_lookup()` is safe because `size = arg+1` with
+  `arg = h>>5` (0–7) and `size > 4` is rejected; `strlen(s)` in `put_string()`
+  always receives a validated argv string or a literal. No change made.
 - **Shell-context misses:** `/apex` `EACCES` sets `dirs=1`, so every no-match
   returns 7 rather than 5/6. Deliberate and documented; `-j` avoids it.
 
@@ -223,4 +244,5 @@ found no new reproducible functional bug, but these are worth recording:
 Environment-limited or deliberately not attempted: a second ROM skip baseline,
 a multi-logical-DEX `041`, `kill -STOP` on a live system service (disruptive),
 API ≤ 29 devices (1-/2-word headers), cgroup `BR_FROZEN_REPLY`, `x86_64`
-devices, and cold-cache timing.
+devices, cold-cache timing, and `binder_start()` permission failures (no such
+denial was observed on this ROM).
