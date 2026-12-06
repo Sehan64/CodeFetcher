@@ -17,7 +17,7 @@ OEM ROM targets.
 
 ## Executive Summary
 
-1. **All previously unverified protocol assumptions (`U` rows in Plan v2 §6) are
+1. **All previously unverified protocol assumptions (`U` rows in the earlier plan §6) are
    confirmed by AOSP source.**
    - Legacy `servicemanager` (API ≤ 29) writes returned binder handles at offset
      `0` without an AIDL `Status` prefix. A **not-found** reply is not empty: it

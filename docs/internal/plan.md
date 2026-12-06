@@ -1,6 +1,6 @@
-# codefetcher — Plan (v7, Dec 2026) — historical working document
+# codefetcher — Plan (1.0.0, Dec 2026) — historical working document
 
-> **Status: closed.** This is the working plan and review history for the v7
+> **Status: closed.** This is the working plan and review history for 1.0.0
 > release, kept for traceability. It is **not** the current product status:
 > see `docs/verification.md` for verified facts and `docs/decisions.md` for
 > rationale. All §5 items and §6 findings are marked done; remaining checks
@@ -16,7 +16,7 @@ runtime, no disk state.
 
 ## 0. Status summary (December 2026)
 
-- **Code:** all v3 P0/P2/P3 items and core P1 items are implemented in
+- **Code:** all earlier P0/P2/P3 items and core P1 items are implemented in
   `codefetcher.c`. `resolve_boot_codes()`/`resolve_const()`/`boot_resolved` and
   the `untrusted` global are gone; `getService = 1` and `'_NTF'` are hardcoded.
 - **Host tests:** `make test` builds and runs an ASan/UBSan harness covering DEX
@@ -35,7 +35,7 @@ runtime, no disk state.
   `u:r:shell:s0`) with -v counters (§3.3), including SELinux `binder { call }`
   denial → exit `4`, real OEM priv-app APKs via `-j`, and a real ART/
   `dexdump -h`-verified DEX `041` container. Still unverified: a second ROM.
-- **Updates in v7 (relative to v6):**
+- **Updates for 1.0.0:**
   - **Done now:** `dex(stored=… inflated=…)` counters in `-v` (§5.6, §6.8);
     `framework.jar` DEXes are stored on this ROM (§3.3, §4). Other JARs are
     inflated (68 on the SurfaceFlinger scan). `skipped_deflated` still counts
@@ -469,7 +469,7 @@ a general-purpose binder client.
 
 ---
 
-## 6. Code review — as-built vs. v7 plan (Dec 2026)
+## 6. Code review — as-built vs. the 1.0.0 plan (Dec 2026)
 
 Scope: `codefetcher.c` (1007 lines), `test_codefetcher.c`, `Makefile`,
 `README.md`, and this plan. Line references are from the reviewed snapshot.
@@ -483,7 +483,7 @@ findings 1 and 7 and the no-EOCD counter were fixed afterwards (§6.1, §6.7,
 §6.8) with `make test` and the NDK gate re-run clean.
 
 **Verdict:** the core DEX/ZIP/binder paths are sound — no memory-safety defect
-was found in the exercised paths. The code was behind the v6 plan: several
+was found in the exercised paths. The code was behind the earlier plan: several
 user-visible exit-code/diagnostic contracts (Phase 2 items 4–7, Phase 3/4
 items 8–13) were unimplemented, and two correctness bugs existed in the ZIP
 EOCD scan and the MUTF-8 comparator. All of these are now fixed, including

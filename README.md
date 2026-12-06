@@ -1,5 +1,7 @@
 # codefetcher
 
+**Version: 1.0.0**
+
 Standalone Android CLI that prints the AIDL `TRANSACTION_*` code for a binder
 service method. It resolves the service's interface descriptor over raw binder
 (`getService` → `INTERFACE_TRANSACTION`) and then scans DEX bytecode for the
