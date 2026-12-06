@@ -1,0 +1,13 @@
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+
+# Editor / OS files
+*.swp
+*~
+.DS_Store
+
+# Tracing artifacts
+.uftrace/

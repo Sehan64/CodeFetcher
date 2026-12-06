@@ -1,0 +1,137 @@
+# Decision log
+
+Companion to `docs/internal/plan.md` §1 (what was locked) and §6 (review
+findings). Section references in the entries below point to that historical
+plan. This log records *why* non-obvious choices were made, so a later cleanup
+does not reverse them by accident. Format per entry: **Decision / Context /
+Consequences / Rejected alternative**.
+
+## D1 — Accept both legacy and AIDL `getService` replies
+
+- **Decision:** parse object-at-offset-0 (API ≤ 29) and `Status::ok()` +
+  object-at-offset-4 (API 30+); probe 3→2→1 token words only on
+  `TF_STATUS_CODE`.
+- **Context:** `servicemanager` changed its wire format without a version
+  handshake the client can query.
+- **Consequences:** a valid handle is the layout proof; corrupt replies with
+  `EPROTO` stop the probe after one transaction (§5.11).
+- **Rejected:** assuming a single layout based on build fingerprint or API
+  guess — breaks on OEM backports.
+
+## D2 — Hardcode `getService = 1` and `INTERFACE_TRANSACTION = '_NTF'`
+
+- **Decision:** fixed transaction codes, no DEX lookup at startup.
+- **Context:** both codes are invariant through Android 16/17; resolving them
+  from bytecode would add a scan and a failure mode before binder even starts.
+- **Consequences:** offline `-d` mode needs no boot-time code resolution.
+- **Rejected:** the earlier `resolve_boot_codes()`/`boot_resolved` machinery.
+
+## D3 — No 5 s retry on `ENOENT`
+
+- **Decision:** exit 3 immediately; document that callers must not cache it.
+- **Context:** `getService()` triggers lazy services asynchronously and returns
+  null right away; retrying would stall every missing-service check.
+- **Consequences:** transient `ENOENT` is a caller-side concern, not a CLI loop.
+- **Rejected:** sleeping 5 s and retrying `ENOENT` inside `lookup_handle()`.
+
+## D4 — Report an implicit `static_values` zero as "no constant"
+
+- **Decision:** omitted trailing `static_values` entries (`R_NO_FIELD`) produce
+  exit 6, never code `0`.
+- **Context:** DEX treats omitted values as `0`, but AIDL codes start at
+  `FIRST_CALL_TRANSACTION = 1`.
+- **Consequences:** no invalid zero code is ever printed.
+- **Rejected:** synthesizing `0` for omitted entries to "complete" the table.
+
+## D5 — Single-file C source, dynamic binary, `dlopen("libz.so")`
+
+- **Decision:** keep `src/codefetcher.c` self-contained; no `-static`, no
+  `DT_NEEDED` on zlib.
+- **Context:** the tool runs on a booted Android system where `libc.so`,
+  `libdl.so` and `libz.so` exist; most framework DEXes are stored uncompressed.
+- **Consequences:** inflate support is loaded lazily; a host fallback tries
+  `libz.so.1` under `#ifndef __ANDROID__`.
+- **Rejected:** static linking with `-lz` always required.
+
+## D6 — `BR_FAILED_REPLY` gets its own errno (`EBADMSG`)
+
+- **Decision:** failed reply → `EBADMSG` → exit 4; zero-consumed write and
+  non-positive `BR_ERROR` remain runtime `EIO` → exit 1; `EPIPE`/`EBUSY` → 1;
+  `EACCES`/`EPERM`/`EPROTO` → 4.
+- **Context:** `EIO` previously had three sources, so exit 4 could not reliably
+  mean "failed transaction" for SELinux `binder { call }` denials.
+- **Consequences:** a single pure `exit_for_lookup_errno()` is testable;
+  `binder_start()` keeps its own mapping because its `ENOENT` means a missing
+  device node, not a missing service.
+- **Rejected:** sharing one `exit_for_errno()` across both paths, or treating
+  every `EIO` as access/protocol failure.
+
+## D7 — Empty/null interface descriptor → `ENODATA` → exit 5
+
+- **Decision:** `len == 0` (C++) and `len == -1` (Java) are "no descriptor",
+  reported before any DEX scan; other malformed string16 replies stay `EPROTO`.
+- **Context:** native services such as `dbinfo`/`meminfo` legitimately return a
+  null descriptor; calling that a protocol error gives the wrong exit 4.
+- **Consequences:** exit 5 means "no stub to find", whether the descriptor is
+  absent or the class is missing.
+- **Rejected:** mapping null descriptor to `EPROTO`, or scanning DEX with an
+  empty class name.
+
+## D8 — Any inconclusive skip promotes a `5`/`6` to exit `7`
+
+- **Decision:** `skipped_deflated > 0 || skipped_bad_dex > 0 ||
+  skipped_dirs > 0` → exit 7, even when a stub with no constant was found.
+- **Context:** the same `$Stub` class can be duplicated across jars; a skipped
+  copy may contain the missing constant. A false negative is worse than a
+  conservative "inconclusive" result.
+- **Consequences:** callers treat `5`/`6`/`7` uniformly; OEM ROMs should
+  baseline the skip counters. `skipped_unreadable` alone does **not** trigger 7.
+- **Rejected:** letting a definitive-looking exit 6 hide an incomplete scan.
+
+## D9 — ZIP sizes come only from the Central Directory
+
+- **Decision:** read `csize`/`usize` from the CD; never require LFH sizes to
+  match; accept only `classes.dex` and `classesN.dex`.
+- **Context:** streaming writers (`zip`, `jar`) set general-purpose bit
+  `0x0008` and legally write zero LFH sizes, with real sizes in the CD and a
+  trailing Data Descriptor.
+- **Consequences:** data-descriptor APKs still scan; `classesBAD.dex` is not
+  treated as a DEX entry.
+- **Rejected:** validating LFH sizes against the CD — it would reject valid
+  archives.
+
+## D10 — `skipped_dirs` counts real directory failures, not noise
+
+- **Decision:** count `opendir()` errors other than `ENOENT`; in `scan_apex()`,
+  `stat()` each `/apex` entry and require `S_ISDIR()` before appending
+  `/javalib`.
+- **Context:** `/apex` contains regular files such as `apex-info-list.xml`;
+  treating them as directories produced `ENOTDIR` and turned every root miss
+  into exit 7. Under a shell caller `/apex` genuinely returns `EACCES`, which
+  *is* a blind spot and should be counted.
+- **Consequences:** root has `dirs=0`; shell has `dirs=1` and its misses are
+  conservatively exit 7.
+- **Rejected:** counting all `opendir()` failures, or ignoring directory
+  failures entirely.
+
+## D11 — Strict MUTF-8 continuation validation
+
+- **Decision:** require `(& 0xc0) == 0x80` on every continuation byte and never
+  consume the byte after an invalid sequence.
+- **Context:** `0xC3 0x00` previously consumed the NUL and broke string-table
+  comparisons. Valid DEX strings never contain raw NUL or truncated sequences,
+  so this is a Low-severity malformed-input hardening item.
+- **Consequences:** sorting stays faithful to UTF-16 code units; NUL still
+  terminates.
+- **Rejected:** treating any non-lead byte as a continuation for speed.
+
+## D12 — Repository layout and this log
+
+- **Decision:** `src/`, `tests/`, `docs/`, `build/`; generated binaries are
+  git-ignored; rationale lives in `docs/decisions.md`, not in the plan.
+- **Context:** the plan already tracks status, verification matrices and review
+  findings; mixing rationale into it made contradictions easy to miss.
+- **Consequences:** a reviewer can check *what* in the internal plan and *why*
+  here; §6 line references are explicitly from the pre-move snapshot.
+- **Rejected:** a flat directory with build outputs beside sources, or an ADR
+  per trivial change.
