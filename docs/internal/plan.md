@@ -513,6 +513,7 @@ only environment-limited device checks remain (§5.14).
 | 19 | Low | Test harness / `main()` hygiene | `usleep(3200000)` replaced by an EINTR-resuming `nanosleep()` loop; `cf_main()` resets stats/verbose/seen; `valid_descriptor_name()` rejects `.` and `a..b`; `cf_opendir` hook lets tests force a real directory failure | 9, 15 |
 | 20 | Info | Final audit | Reverse-endian DEX tag rejected (documented limitation, needs endian-aware readers); `read_consumed` bound, `offsets_size` alignment and symmetric `bfd` cleanup implemented; two `clang --analyze` warnings are false positives; shell `dirs=1` → exit 7 is deliberate. See `docs/verification.md` "Audit notes" | — |
 | 21 | Low | Makefile / test isolation | `HOST_TAG` defaults to official `linux-x86_64`; `WARNINGS` separated from `CFLAGS`; mocks no longer scan real host dirs or close an arbitrary fd 200 | 14 |
+| 22 | Medium | Private errno markers | `CF_E_*` moved off real errno values so `ENODATA` from ioctl cannot be misreported as "no descriptor" (exit 5); `binder_err_text()` handles both markers | 4 |
 
 ### 6.1 EOCD false positive (confirmed, fixed)
 The backward loop finds the highest-address `PK\x05\x06` and only then

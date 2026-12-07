@@ -1388,6 +1388,10 @@ static void test_exit_mapping(void) {
     assert(exit_for_lookup_errno(EPROTO) == 4);
     assert(exit_for_lookup_errno(CF_E_FAILED_REPLY) == 4);
     assert(exit_for_lookup_errno(ENOENT) == 3);
+    /* Real errno values must never be mistaken for private markers. */
+    assert(exit_for_lookup_errno(ENODATA) == 1);
+    assert(exit_for_lookup_errno(EBADMSG) == 1);
+    assert(exit_for_lookup_errno(EBUSY) == 1);
     assert(exit_for_lookup_errno(CF_E_NO_DESCRIPTOR) == 5);
     assert(exit_for_lookup_errno(EPIPE) == 1);
     assert(exit_for_lookup_errno(EBUSY) == 1);
@@ -1404,6 +1408,8 @@ static void test_exit_mapping(void) {
 
     assert(!strcmp(binder_err_text(CF_E_FAILED_REPLY),
                    "binder transaction failed (BR_FAILED_REPLY); check logcat/dmesg for avc denials"));
+    assert(!strcmp(binder_err_text(CF_E_NO_DESCRIPTOR),
+                   "service has no interface descriptor"));
 }
 
 int main(void) {

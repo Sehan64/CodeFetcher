@@ -6,14 +6,24 @@ SDK 36 / arm64 OEM ROM (Infinix X6873), KernelSU root and a real `adb shell`
 
 ## Build provenance
 
-The device binaries were built from source commit
-`ffaa6188bbd6fbf713aa21bd067ba0b80b10c768` (the 1.0.0 release commit).
-`build/codefetcher64` SHA-256:
-`673168a0e0474414b9461da80d52c5576038f2153f1ce053f4de4895ebd9ff40`.
+The device binaries were built with `make HOST_TAG=linux-aarch64 all`; the
+source commit is recorded in the 1.0.0 release tag. SHA-256:
+
+| Binary | SHA-256 |
+|---|---|
+| `build/codefetcher64` | `ba5af3351157197ce0fa1d7ebedf7a22232bb418753239e29d22b0b423f217fd` |
+| `build/codefetcher32` | `60b4dd0cad9bb6147b89b03681e1f8a80470d95b280da423dc1598ab0e36c062` |
+| `build/codefetcher32-legacy` | `d76f564aa96b153d3b8a07e83d43ab4be0d0ae7f05c4380b976905df04fc5bf9` |
+
 Toolchain: Android NDK r30 `30.0.16248370`, Clang 21.0.0 from the locally
 installed `linux-aarch64` prebuilt (a custom HomuHomu833 build, not the stock
-Google `linux-x86_64` package); target `aarch64-linux-android24`. The host
-harness passed **27 test functions** under ASan/UBSan.
+Google `linux-x86_64` package); target `aarch64-linux-android24`. A compile or
+link against the stock Google package was **not** possible on this host; the
+gate is verified only with the custom prebuilt.
+
+The **27 host test functions** passed under ASan/UBSan on the same Android 16
+(SDK 36) / `aarch64` device, kernel `6.1.157-android14`, in Termux, using the
+host Clang 21.1.8 (`aarch64-unknown-linux-android24`) via `make test`.
 
 ## Host harness
 
@@ -229,6 +239,10 @@ found no new reproducible functional bug, but these are worth recording:
   size to be a multiple of `sizeof(binder_size_t)` before treating it as a
   handle offset; `test_lookup_once()` covers a valid-looking object with an
   unaligned size and expects `EPROTO`.
+- **Private errno markers — fixed:** `CF_E_FAILED_REPLY` and
+  `CF_E_NO_DESCRIPTOR` now use private values (100001/100002) so a real
+  `ENODATA`/`EBADMSG`/`EBUSY` from ioctl maps to exit 1, not 5/4; both private
+  values are handled in `binder_err_text()`.
 - **`bfd` cleanup — fixed:** the `main()` wrapper now closes `bfd` after
   `cf_run()` as well as before it, mirroring `reset_seen()`. Harmless in a
   one-shot CLI, cleaner for repeated `cf_main()` calls.
@@ -242,7 +256,9 @@ found no new reproducible functional bug, but these are worth recording:
 ## Known gaps
 
 Environment-limited or deliberately not attempted: a second ROM skip baseline,
-a multi-logical-DEX `041`, `kill -STOP` on a live system service (disruptive),
-API ≤ 29 devices (1-/2-word headers), cgroup `BR_FROZEN_REPLY`, `x86_64`
-devices, cold-cache timing, and `binder_start()` permission failures (no such
-denial was observed on this ROM).
+a multi-logical-DEX `041`, a live blocking binder call via `kill -STOP`
+(disruptive; the SIGALRM deadline is verified with mocks and the real timer
+only), API ≤ 29 devices (1-/2-word headers), cgroup `BR_FROZEN_REPLY`, `x86_64`
+devices, cold-cache timing, a compile/link with the stock Google NDK package,
+and `binder_start()` permission failures (no such denial was observed on this
+ROM).

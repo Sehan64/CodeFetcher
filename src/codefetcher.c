@@ -41,8 +41,9 @@
 #define INTERFACE_TRANSACTION_CODE 0x5f4e5446u  /* '_NTF' */
 #define CF_BR_FROZEN_REPLY _IO('r', 18)
 #define CF_BR_ONEWAY_SPAM_SUSPECT _IO('r', 19)
-#define CF_E_FAILED_REPLY EBADMSG  /* BR_FAILED_REPLY: distinct from runtime EIO */
-#define CF_E_NO_DESCRIPTOR ENODATA /* INTERFACE_TRANSACTION len == 0 or -1 */
+/* Private markers: real errno values could collide with ioctl errors. */
+#define CF_E_FAILED_REPLY (100000 + 1)  /* BR_FAILED_REPLY */
+#define CF_E_NO_DESCRIPTOR (100000 + 2) /* INTERFACE_TRANSACTION len == 0 or -1 */
 
 struct stats {
     int files_opened, dex_seen, jars_without_dex;
@@ -871,6 +872,8 @@ static int exit_for_start_errno(int e) {
 static const char *binder_err_text(int e) {
     if (e == CF_E_FAILED_REPLY)
         return "binder transaction failed (BR_FAILED_REPLY); check logcat/dmesg for avc denials";
+    if (e == CF_E_NO_DESCRIPTOR)
+        return "service has no interface descriptor";
     return strerror(e);
 }
 

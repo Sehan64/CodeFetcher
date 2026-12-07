@@ -22,7 +22,9 @@ Consequences / Rejected alternative**.
 
 - **Decision:** fixed transaction codes, no DEX lookup at startup.
 - **Context:** both codes were verified on Android 16 (SDK 36); Android 17 is
-  expected to keep them but is **not** evidenced here. Resolving them from
+  expected to keep them but is **not** evidenced here. The older-API claim for
+  `getService = 1` rests on AOSP `frameworks/native/cmds/servicemanager/service_manager.c`
+  (`SVC_MGR_GET_SERVICE`), not on the device run. Resolving the codes from
   bytecode would add a scan and a failure mode before binder even starts.
 - **Consequences:** offline `-d` mode needs no boot-time code resolution.
 - **Rejected:** the earlier `resolve_boot_codes()`/`boot_resolved` machinery.
@@ -54,20 +56,22 @@ Consequences / Rejected alternative**.
   `libz.so.1` under `#ifndef __ANDROID__`.
 - **Rejected:** static linking with `-lz` always required.
 
-## D6 — `BR_FAILED_REPLY` gets its own errno (`EBADMSG`)
+## D6 — Private errno markers for failed reply / no descriptor
 
-- **Decision:** failed reply → `EBADMSG` → exit 4; zero-consumed write and
-  non-positive `BR_ERROR` remain runtime `EIO` → exit 1; `EPIPE`/`EBUSY` → 1;
+- **Decision:** `CF_E_FAILED_REPLY = 100001` → exit 4 and
+  `CF_E_NO_DESCRIPTOR = 100002` → exit 5; zero-consumed write and non-positive
+  `BR_ERROR` remain runtime `EIO` → exit 1; `EPIPE`/`EBUSY` → 1;
   `EACCES`/`EPERM`/`EPROTO` → 4.
 - **Context:** `EIO` previously had three sources, so exit 4 could not reliably
-  mean "failed transaction" for SELinux `binder { call }` denials.
-- **Consequences:** a single pure `exit_for_lookup_errno()` is testable;
-  `binder_start()` keeps its own mapping because its `ENOENT` means a missing
-  device node, not a missing service.
-- **Known tradeoff:** the markers reuse real errno values (`EBADMSG`, `EBUSY`,
-  `ENODATA`). A `BR_ERROR` payload could in principle collide with one of them,
-  but that would still map to the intended exit code, so no private value range
-  was introduced.
+  mean "failed transaction" for SELinux `binder { call }` denials. Reusing real
+  errno values as markers was also unsafe: a genuine `ENODATA` from an ioctl
+  would have been reported as "no interface descriptor" (exit 5) instead of a
+  runtime error (exit 1).
+- **Consequences:** a single pure `exit_for_lookup_errno()` is testable, with
+  cases proving real `ENODATA`/`EBADMSG`/`EBUSY` map to 1; `binder_start()`
+  keeps its own mapping because its `ENOENT` means a missing device node, not a
+  missing service. `binder_err_text()` special-cases both private markers.
+- **Rejected:** private values were chosen over reusing real errno markers.
 - **Rejected:** sharing one `exit_for_errno()` across both paths, or treating
   every `EIO` as access/protocol failure.
 
@@ -117,9 +121,9 @@ Consequences / Rejected alternative**.
   treating them as directories produced `ENOTDIR` and turned every root miss
   into exit 7. Under a shell caller `/apex` genuinely returns `EACCES`, which
   *is* a blind spot and should be counted.
-- **Consequences:** root has `dirs=0`; a shell caller has `dirs=1` and therefore
-  gets **exit 7 for every miss**, not 5/6. Use `-j` with explicit paths if that
-  distinction matters.
+- **Consequences:** root has `dirs=0`; a shell caller has `dirs=1`. The
+  practical consequence (every shell miss exits 7; use `-j` for 5/6) is the
+  canonical statement in **D8** — this decision only defines what is counted.
 - **Rejected:** counting all `opendir()` failures, or ignoring directory
   failures entirely.
 
@@ -150,12 +154,16 @@ Consequences / Rejected alternative**.
 - **Decision:** arm a process-lifetime 3 s `SIGALRM` with `SA_RESTART` cleared,
   plus a 100 ms repeating interval; `timed_out` is checked before each ioctl.
 - **Context:** a synchronous `BINDER_WRITE_READ` to a stopped/frozen target can
-  block forever with no readable event on the binder fd; polling would not
-  interrupt an in-flight ioctl.
-- **Consequences:** the deadline fires even inside a blocking ioctl, and the
-  timer is disarmed before the exit code is chosen to avoid a queued signal.
-- **Rejected:** `poll()`/`select()` on the binder fd, or relying on the kernel
-  to time out.
+  block forever. Polling the binder fd *before* the read ioctl could also bound
+  that wait, but would not interrupt a call already in flight; it also needs
+  extra fd/state handling.
+- **Consequences:** the signal covers blocking inside **either** ioctl and needs
+  no extra fd state; the timer is disarmed before the exit code is chosen to
+  avoid a queued signal. The claim that the deadline fires inside a live
+  blocking binder call is **expected, verified with mocks and the real timer
+  only** — `kill -STOP` was not attempted (see Known gaps in
+  `docs/verification.md`).
+- **Rejected:** relying on polling alone, or on the kernel to time out.
 
 ## D14 — `-j` uses linear lookup and replaces the default scan
 
