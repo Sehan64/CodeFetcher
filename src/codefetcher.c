@@ -63,26 +63,59 @@ static void on_alarm(int sig) {
     if (armed) timed_out = 1;
 }
 
-static void timeout_arm(void) {
+struct timeout_state {
+    struct sigaction action;
+    sigset_t alarms;
+    int was_blocked;
+};
+
+static void timeout_restore_signals(const struct timeout_state *saved) {
+    /* A full SIG_SETMASK restore would drop real-time signals on 32-bit
+     * Android, where sigset_t only holds the low 32 signal bits. */
+    if (saved->was_blocked) sigprocmask(SIG_BLOCK, &saved->alarms, NULL);
+    sigaction(SIGALRM, &saved->action, NULL);
+}
+
+static int timeout_arm(struct timeout_state *saved) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_alarm;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGALRM, &sa, NULL);
+    if (sigaction(SIGALRM, &sa, &saved->action) < 0) return -1;
+    /* exec preserves the parent's signal mask. Install our handler before
+     * unblocking SIGALRM so a pending alarm cannot terminate the CLI. */
+    sigset_t old_mask;
+    sigemptyset(&saved->alarms);
+    sigaddset(&saved->alarms, SIGALRM);
+    if (sigprocmask(SIG_UNBLOCK, &saved->alarms, &old_mask) < 0) {
+        int err = errno;
+        sigaction(SIGALRM, &saved->action, NULL);
+        errno = err;
+        return -1;
+    }
+    saved->was_blocked = sigismember(&old_mask, SIGALRM) == 1;
     struct itimerval it;
     memset(&it, 0, sizeof(it));
     it.it_value.tv_sec = 3;
     it.it_interval.tv_usec = 100000;
     timed_out = 0;
     armed = 1;
-    setitimer(ITIMER_REAL, &it, NULL);
+    if (setitimer(ITIMER_REAL, &it, NULL) < 0) {
+        int err = errno;
+        armed = 0;
+        timeout_restore_signals(saved);
+        errno = err;
+        return -1;
+    }
+    return 0;
 }
 
-static void timeout_disarm(void) {
+static void timeout_disarm(const struct timeout_state *saved) {
     armed = 0;
     struct itimerval it;
     memset(&it, 0, sizeof(it));
     setitimer(ITIMER_REAL, &it, NULL);
+    timeout_restore_signals(saved);
 }
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -106,15 +139,35 @@ static int uleb(const uint8_t *b, size_t n, size_t *pos, uint32_t *out) {
 struct dex {
     const uint8_t *b;
     size_t n;
+    uint32_t stride;  /* 041 logical file size, zero for standalone DEX */
     uint32_t str_n, str_off, type_n, type_off, field_n, field_off, class_n, class_off;
 };
+
+/* Return zero for an invalid 041 header. Only a following header needs
+ * four-byte alignment. The container itself may end on any byte. */
+static uint32_t dex041_stride(const uint8_t *base, size_t n, size_t off) {
+    if (off > n || n - off < 0x78 || off % 4 != 0) return 0;
+    const uint8_t *b = base + off;
+    if (memcmp(b, "dex\n041\0", 8) != 0 || rd32(b + 36) != 0x78 ||
+        rd32(b + 40) != 0x12345678u || rd32(b + 0x70) != n || rd32(b + 0x74) != off)
+        return 0;
+    uint32_t size = rd32(b + 32);
+    return size >= 0x78 && size <= n - off ? size : 0;
+}
 
 static int dex_open(struct dex *d, const uint8_t *base, size_t n, size_t hdr_off) {
     if (hdr_off > n || n - hdr_off < 0x70) return -1;
     const uint8_t *b = base + hdr_off;
-    size_t min_hdr = memcmp(b + 4, "041\0", 4) == 0 ? 0x78u : 0x70u;
-    if (n - hdr_off < min_hdr || memcmp(b, "dex\n", 4) != 0 ||
-        rd32(b + 40) != 0x12345678u) return -1;
+    if (memcmp(b + 4, "041\0", 4) == 0) {
+        d->stride = dex041_stride(base, n, hdr_off);
+        if (!d->stride) return -1;
+        /* A match stops the scan, so verify where file_size lands first. */
+        size_t next = hdr_off + d->stride;
+        if (next < n && !dex041_stride(base, n, next)) return -1;
+    } else {
+        if (memcmp(b, "dex\n", 4) != 0 || rd32(b + 40) != 0x12345678u) return -1;
+        d->stride = 0;
+    }
     d->b = base;
     d->n = n;
     d->str_n = rd32(b + 56);   d->str_off = rd32(b + 60);
@@ -281,10 +334,16 @@ static int dex_lookup(const struct dex *d, const char *cls, const char *field,
         unsigned type = h & 0x1f, arg = h >> 5;
         if (type != 0x04 && type != 0x00 && type != 0x02) return R_NO_FIELD;
         unsigned size = arg + 1;
-        if (size > 4 || size > d->n - vp) return R_BAD;
+        if ((type == 0x00 && size != 1) || (type == 0x02 && size > 2) ||
+            size > 4 || size > d->n - vp) return R_BAD;
         uint32_t v = 0;
         for (unsigned k = 0; k < size; ++k) v |= (uint32_t)d->b[vp + k] << (8 * k);
         if (size < 4 && (v & (1u << (size * 8 - 1)))) v |= ~0u << (size * 8);
+        /* A later copy of the stub may contain a valid AIDL code. */
+        if (v == 0 || v > 0x00ffffffu) {
+            VLOG("skip %s in %s: invalid AIDL transaction code %d\n", field, cls, (int32_t)v);
+            return R_NO_FIELD;
+        }
         *out = (int32_t)v;
         return R_FOUND;
     }
@@ -429,7 +488,7 @@ struct query {
     char class_desc[512];
     char field[256];
     int32_t code;
-    int state;               /* 0 = not found, 1 = found, 2 = class found but no such constant */
+    int state;               /* 0 = not found, 1 = found, 2 = class found but no valid code */
     int untrusted;           /* -j files may be hand-edited: linear lookup, no sorted tables */
     char where[PATH_MAX];    /* file being scanned / where the constant was found */
     char partial[PATH_MAX];  /* where state 2 was first seen */
@@ -450,13 +509,8 @@ static int on_dex(const uint8_t *b, size_t n, void *ctx) {
             q->state = 2;
             snprintf(q->partial, sizeof(q->partial), "%s", q->where);
         }
-        if (memcmp(b + off + 4, "041\0", 4) != 0) break;
-        uint32_t fsize = rd32(b + off + 32);
-        if (fsize < 0x78 || fsize > n - off) {
-            stats.skipped_bad_dex++;
-            break;
-        }
-        off += fsize;
+        if (!d.stride) break;
+        off += d.stride;
     }
     return 0;
 }
@@ -486,9 +540,13 @@ static int search_path(const char *path, struct query *q) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { stats.skipped_unreadable++; VLOG("skip %s: %s\n", path, strerror(errno)); return 0; }
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
-        (uint64_t)st.st_size > SIZE_MAX || st.st_size < 22) {
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > SIZE_MAX) {
         stats.skipped_unreadable++;
+        close(fd);
+        return 0;
+    }
+    if (st.st_size < 22) {  /* Too short for a ZIP end record or a DEX header. */
+        stats.skipped_bad_dex++;
         close(fd);
         return 0;
     }
@@ -888,7 +946,7 @@ static void usage(const char *prog) {
             "      verbose diagnostics on stderr\n"
             "Exit: 0 found, 1 binder/runtime/timeout/dead/frozen, 2 usage,\n"
             "      3 service not found, 4 binder access/protocol (BR_FAILED_REPLY),\n"
-            "      5 no stub class, 6 constant missing (may become 7 if a DEX was skipped),\n"
+            "      5 no stub class, 6 no valid constant (may become 7 if a DEX was skipped),\n"
             "      7 no searchable DEX or inconclusive scan\n",
              prog);
 }
@@ -959,17 +1017,21 @@ static int cf_run(int argc, char **argv) {
             fprintf(stderr, "codefetcher: binder: %s\n", binder_err_text(e));
             return exit_for_start_errno(e);
         }
-        timeout_arm();
+        struct timeout_state saved;
+        if (timeout_arm(&saved) < 0) {
+            fprintf(stderr, "codefetcher: cannot arm binder timeout: %s\n", strerror(errno));
+            return 1;
+        }
         uint32_t handle;
         if (lookup_handle(service, &handle) < 0) {
             int e = errno;
-            timeout_disarm();
+            timeout_disarm(&saved);
             fprintf(stderr, "codefetcher: cannot find service %s: %s\n", service, binder_err_text(e));
             return exit_for_lookup_errno(e);
         }
         if (fetch_descriptor(handle, descriptor, sizeof(descriptor) - 16) < 0) {
             int e = errno;
-            timeout_disarm();
+            timeout_disarm(&saved);
             /* A native service with no interface descriptor has no DEX stub
              * to look for: report it as a definitive miss before scanning. */
             if (e == CF_E_NO_DESCRIPTOR) {
@@ -979,7 +1041,7 @@ static int cf_run(int argc, char **argv) {
             fprintf(stderr, "codefetcher: cannot get descriptor of %s: %s\n", service, binder_err_text(e));
             return exit_for_lookup_errno(e);
         }
-        timeout_disarm();
+        timeout_disarm(&saved);
         VLOG("descriptor: %s\n", descriptor);
     }
 
@@ -1017,7 +1079,7 @@ static int cf_run(int argc, char **argv) {
      * stub that was found still deserves its diagnostic on exit 7. */
     if (stats.skipped_deflated > 0 || stats.skipped_bad_dex > 0 || stats.skipped_dirs > 0) {
         if (q.state == 2)
-            fprintf(stderr, "codefetcher: incomplete scan for %s (partial stub %s lacked %s; "
+            fprintf(stderr, "codefetcher: incomplete scan for %s (partial stub %s had no valid value for %s; "
                             "deflate=%d unreadable=%d baddex=%d dirs=%d; try -j)\n",
                     descriptor, q.partial, q.field, stats.skipped_deflated,
                     stats.skipped_unreadable, stats.skipped_bad_dex, stats.skipped_dirs);
@@ -1029,8 +1091,7 @@ static int cf_run(int argc, char **argv) {
         return 7;
     }
     if (q.state == 2) {
-        fprintf(stderr, "codefetcher: %s exists (%s) but has no constant %s "
-                        "(typo or minified/stripped constant)\n",
+        fprintf(stderr, "codefetcher: %s exists (%s) but has no valid value for %s\n",
                 descriptor, q.partial, q.field);
         return 6;
     }

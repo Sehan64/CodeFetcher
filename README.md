@@ -57,7 +57,9 @@ codefetcher -v power acquireWakeLock
    layouts 3 → 2 → 1 words (`SYST`) until servicemanager accepts one. Only a
    rejected layout (`EPROTO`) triggers another probe; timeouts and access
    errors stop immediately. A 3-second `SIGALRM` timeout with a 100 ms repeat
-   guards against a stopped target.
+   guards against a stopped target. The CLI temporarily unblocks `SIGALRM`
+   if the caller masked it. It restores the previous `SIGALRM` handler and
+   blocking state afterward, leaving other signals alone.
 2. **Descriptor** — sends `INTERFACE_TRANSACTION` (`'_NTF'`) to the service
    handle and decodes the bare `string16` reply. Native services answer this
    through libbinder even though the C servicemanager does not implement it.
@@ -65,7 +67,7 @@ codefetcher -v power acquireWakeLock
    `TRANSACTION_<Method>` in `class_data`/`static_values`. `BOOTCLASSPATH`,
    `DEX2OATBOOTCLASSPATH`, `SYSTEMSERVERCLASSPATH`, the framework directories
    and APEX `javalib` JARs are scanned by default; `-j` replaces that list.
-   Stubs missing the constant no longer stop the scan.
+   The scan continues past stubs with a missing or out-of-range constant.
 
 Binder transaction codes are hardcoded: `getService = 1`,
 `INTERFACE_TRANSACTION = '_NTF'`. These are wire codes, not process exit codes.
@@ -80,7 +82,7 @@ Binder transaction codes are hardcoded: `getService = 1`,
 | 3 | Service not found (`ENOENT`) |
 | 4 | Binder access or protocol/layout failure (`EACCES`, `EPERM`, `EPROTO`, `BR_FAILED_REPLY`) |
 | 5 | DEX searched, descriptor resolved, no Java `$Stub` class — includes services with no interface descriptor |
-| 6 | `$Stub` class found, constant missing |
+| 6 | `$Stub` class found, no valid transaction constant |
 | 7 | No searchable DEX bytecode at all (`files=0` or `dex=0`), or an inconclusive scan (a skipped/malformed DEX entry or an unlistable directory) |
 
 A `.vdex`-stripped JAR only increments `jars_without_dex`; it is not itself an
@@ -89,7 +91,7 @@ inconclusive skip. If zero DEXes parse across the whole scan (`dex=0`), exit is
 stripped, no `$Stub` is found and the result is `5`.
 
 A `$Stub` can be duplicated across jars, so **both** exit `5` (no stub) and exit
-`6` (stub found, constant missing) are deliberately promoted to `7` when
+`6` (stub found, no valid constant) are deliberately promoted to `7` when
 `skipped_deflated`, `skipped_bad_dex`, or `dirs` is nonzero: the stub or its
 constant may exist in a skipped entry or directory. This is conservative by
 design. Unreadable paths alone do **not** change `5`/`6`.
@@ -115,8 +117,9 @@ observable but is not a parse-success count.
 
 `jars_without_dex` counts JARs with no `classes*.dex` entry, such as
 `.vdex`-stripped artifacts. `skipped_deflated` counts deflate failures,
-`skipped_bad_dex` counts truncated or malformed DEX entries and unsupported ZIP
-compression, and `dirs` counts directories that could not be listed (excluding
+`skipped_bad_dex` counts truncated files (including those under 22 bytes),
+malformed DEX entries and unsupported ZIP compression. The `dirs` counter
+tracks directories that could not be listed (excluding
 the normal `ENOENT` case — for example `/apex` returns `EACCES` to a shell
 caller). A nonzero `dirs` promotes a `5`/`6` to `7`, since a stub in that
 directory would otherwise be missed silently.
@@ -137,10 +140,9 @@ it.
   between them is strictly diagnostic; do not cache a negative result.
 - Cache successes (`exit 0`) keyed by `(build fingerprint, descriptor, method)`,
   plus the APK version when a `-j` target supplied the DEX.
-- `R_NO_FIELD` deviation: trailing omitted `static_values` entries are
-  implicitly `0` per the DEX spec, but AIDL `TRANSACTION_*` codes start at `1`
-  (`FIRST_CALL_TRANSACTION`), so an implicit `0` is reported as a missing
-  constant rather than emitted as a code.
+- Only AIDL transaction codes in `1..0x00FFFFFF` are valid. An omitted DEX
+  value, explicit zero, negative value or larger code counts as missing.
+  Use `-v` to see rejected values.
 - `.vdex`-stripped or R8-minified OEM APKs have no Java `$Stub` constant to
   extract (Non-goals: `.vdex` parsing and `onTransact` disassembly). Fall back
   to a build-tested hardcoded code or an unstripped artifact.
@@ -170,9 +172,8 @@ A method-8 raw-deflate ZIP fixture exercises `inflate_dex()` and
 `codefetcher32` is the standard 32-bit `arm` build (protocol 8, no
 `-DBINDER_IPC_32BIT`) for 32-bit userspace on a 64-bit kernel. Only use
 `codefetcher32-legacy` on a legacy 32-bit kernel that reports protocol 7.
-Static builds must link `-lz` directly because
-`dlopen("libz.so")` is unavailable in static binaries; dynamic builds below API
-23 need `-ldl`.
+The CLI loads zlib dynamically. Supporting compressed DEX entries in a static
+build would require direct zlib calls and linking with `-lz`.
 
 ## Limits
 
@@ -185,9 +186,10 @@ Static builds must link `-lz` directly because
 - `skip_value` recursion is capped at depth 8; `already_seen` keeps at most 1024 paths.
 - Native AIDL services without a Java `$Stub`, and dexpreopt-stripped JARs whose
   bytecode lives only in `.vdex`, have no DEX constant to extract.
-- DEX `041` containers (Android 15/16, experimental) are supported. Only `041`
-  headers use `file_size` as the stride to the next logical DEX; standard
-  `035`–`040` DEXes are parsed once.
+- DEX `041` containers (Android 15/16, experimental) are supported. Each
+  120-byte header must start on a four-byte boundary. Its `file_size` must
+  lead to the next header or the container end, which can fall on any byte.
+  Standard `035`–`040` DEXes are parsed once.
 
 ## Verification
 

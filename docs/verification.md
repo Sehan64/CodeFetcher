@@ -4,7 +4,7 @@ As of December 2026. The device observations below are from one Android 16 /
 SDK 36 / arm64 OEM ROM (Infinix X6873), KernelSU root and a real `adb shell`
 (`uid 2000`, `u:r:shell:s0`). `/dev/binder` → `/dev/binderfs/binder`.
 
-## Build provenance
+## Build provenance for 1.0.0
 
 The device binaries were built with `make HOST_TAG=linux-aarch64 all`; the
 source commit is recorded in the 1.0.0 release tag. SHA-256:
@@ -27,21 +27,40 @@ host Clang 21.1.8 (`aarch64-unknown-linux-android24`) via `make test`.
 
 ## Host harness
 
+The December 25, 2026 revision passed all 28 host tests under ASan/UBSan.
+The binary hashes and root and shell matrix describe the original 1.0.0
+build. The new offline checks used D8-generated stubs and a copy of
+`framework-ranging.jar` from the device. The updated arm64 CLI also resolved
+`-j /system/framework/framework.jar power acquireWakeLock` to `1` in Termux
+with `SIGALRM` both blocked and unblocked at launch.
+
+After the DEX and signal fixes, all 28 tests passed again under ASan/UBSan.
+A separate arm64 check wrapped `setitimer()` to simulate an `EIO` failure.
+With `SIGALRM` initially blocked or unblocked, both normal cleanup and
+failure cleanup preserved the previous handler, the alarm blocking state,
+an inherited `SIGRTMAX` block and a `SIGUSR1` block added during setup.
+The 32-bit binaries compiled but could not run on this arm64-only device.
+
 `make test` builds `build/test_codefetcher` under ASan/UBSan and passes. The
 harness also compiles directly (`cc tests/test_codefetcher.c -lz -ldl`) thanks
 to the `main` → `cf_main` guard in the source.
 
 Covered:
 
-- DEX constants and 1-/2-byte sign extension (`test_dex_edge_cases()`), missing
+- `test_out_of_range_codes()` checks that explicit zero, negative and
+  above-range constants yield exit 6 or let a later valid stub win.
+  `test_truncated_exit7()` pairs 0-, 10- and 21-byte files with a valid stub.
+- DEX constants and sign extension (`test_dex_edge_cases()`), missing
   class/field, unsorted string/type tables resolved with `untrusted = 1`,
   synthetic multi-DEX `041` container, `file_size == 0`, trailing padding,
   stored ZIP / 0-DEX JAR, method-8 raw-deflate ZIP (valid and corrupt).
+- `test_dex041()` accepts an odd-sized final logical DEX and rejects a
+  124-byte header, invalid strides, a misaligned successor and a successor
+  with an incorrect `header_offset` even when the first DEX has a match.
 - `skip_value()` bounds and a real `found > 0` decode where one encoded value
   is skipped before the target (`test_dex_edge_cases()`), oversized
   `0x1c`/`0x1d` counts, bad `csize`, directory `-j`, `R_BAD` and corrupt
-  Central Directory accounting, invalid DEX `041` `file_size` (0, < `0x78`,
-  past EOF) counted in `test_dex041()`, and out-of-bounds `class_data_off` /
+  Central Directory accounting, and out-of-bounds `class_data_off` /
   `static_values_off` returning `R_BAD` instead of `R_NO_FIELD`
   (`test_bad_class_offsets()`).
 - EOCD comment false positives (including a 65535-byte comment), CD-signature
@@ -66,9 +85,11 @@ Covered:
   -Wredundant-decls) independently of `CFLAGS`; mocks return `ENOENT` for
   non-`/apex` directories and use `open("/dev/null")` as a safe fd instead of
   a fixed number 200.
-- Pure and real signal paths: `test_real_alarm()` sleeps ~3.2 s via
-  `nanosleep()` (adding a fixed ~3 s to `make test`) and checks `timed_out` and
-  disarm; `test_fuzz_sweep()` mutates 2000 DEX/ZIP inputs.
+- `test_real_alarm()` uses `getitimer()` to check the three-second deadline,
+  100 ms repeat and cancellation. The alarm interrupts `nanosleep()` even
+  when `SIGALRM` was initially blocked. The test checks that cleanup restores
+  the alarm handler and blocking state and preserves a new `SIGUSR1` block.
+- `test_fuzz_sweep()` mutates 2000 DEX/ZIP inputs.
 - Incomplete-scan exit 7 (bad dex, corrupt deflate) versus unreadable-only
   5/6, `skipped_dirs` on ENOTDIR vs ENOENT, and the `/apex` regular-file
   regression.
@@ -219,6 +240,13 @@ uprobestats, uwb). For `/apex/com.android.uwb/javalib/framework-ranging.jar`:
 android.ranging.IRangingCapabilitiesCallback onRangingCapabilities` → `1`,
 exit 0. No multi-logical-DEX `041` container was found on this ROM, so that
 stride is covered only by the synthetic host test.
+
+In a follow-up check, the updated arm64 CLI and ART `dexdump -h` both
+accepted the original 253,776-byte DEX and a 253,777-byte copy with a
+one-byte link section. Both copies resolved the callback to code `1`.
+Both tools rejected a separate copy with `header_size = 124`. The CLI
+returned exit 7 with `baddex=1`. Each modified copy had its DEX signature
+and checksum recalculated.
 
 ## Audit notes (latent issues, not observed in normal use)
 

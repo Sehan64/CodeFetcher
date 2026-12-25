@@ -37,13 +37,14 @@ Consequences / Rejected alternative**.
 - **Consequences:** transient `ENOENT` is a caller-side concern, not a CLI loop.
 - **Rejected:** sleeping 5 s and retrying `ENOENT` inside `lookup_handle()`.
 
-## D4 — Report an implicit `static_values` zero as "no constant"
+## D4 — Accept only AIDL transaction codes in `1..0x00FFFFFF`
 
-- **Decision:** omitted trailing `static_values` entries (`R_NO_FIELD`) produce
-  exit 6, never code `0`.
-- **Context:** DEX treats omitted values as `0`, but AIDL codes start at
-  `FIRST_CALL_TRANSACTION = 1`.
-- **Consequences:** no invalid zero code is ever printed.
+- **Decision** — After sign extension, `dex_lookup()` returns `R_NO_FIELD`
+  for out-of-range values just as it does for omitted trailing entries.
+- **Context** — DEX treats omitted values as zero. AIDL codes run from
+  `FIRST_CALL_TRANSACTION = 1` through `LAST_CALL_TRANSACTION = 0x00FFFFFF`.
+- **Consequences** — A later stub can provide a valid code. A complete scan
+  with only invalid constants returns exit 6.
 - **Rejected:** synthesizing `0` for omitted entries to "complete" the table.
 
 ## D5 — Single-file C source, dynamic binary, `dlopen("libz.so")`
@@ -151,18 +152,20 @@ Consequences / Rejected alternative**.
 
 ## D13 — `SIGALRM` with a 100 ms repeat, not fd polling
 
-- **Decision:** arm a process-lifetime 3 s `SIGALRM` with `SA_RESTART` cleared,
-  plus a 100 ms repeating interval; `timed_out` is checked before each ioctl.
+- **Decision** — Arm a 3 s `SIGALRM` with `SA_RESTART` cleared,
+  plus a 100 ms repeating interval. The CLI unblocks `SIGALRM` even if the
+  parent blocked it before exec. It checks `timed_out` before each ioctl.
 - **Context:** a synchronous `BINDER_WRITE_READ` to a stopped/frozen target can
   block forever. Polling the binder fd *before* the read ioctl could also bound
   that wait, but would not interrupt a call already in flight; it also needs
   extra fd/state handling.
-- **Consequences:** the signal covers blocking inside **either** ioctl and needs
-  no extra fd state; the timer is disarmed before the exit code is chosen to
-  avoid a queued signal. The claim that the deadline fires inside a live
-  blocking binder call is **expected, verified with mocks and the real timer
-  only** — `kill -STOP` was not attempted (see Known gaps in
-  `docs/verification.md`).
+- **Consequences** — Setup failure returns exit 1 before the first lookup.
+  Cleanup restores the previous handler and reblocks `SIGALRM` only if it
+  was blocked at launch. Restoring the entire mask with `SIG_SETMASK` would
+  lose real-time signal bits on 32-bit Android, where `sigset_t` has only
+  32 bits. Tests cover the real timer and mocked ioctls. A live blocked
+  Binder call remains untested
+  (see Known gaps in `docs/verification.md`).
 - **Rejected:** relying on polling alone, or on the kernel to time out.
 
 ## D14 — `-j` uses linear lookup and replaces the default scan

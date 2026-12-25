@@ -141,16 +141,22 @@ static void test_dex041(void) {
     size_t n1, n2;
     uint8_t *first = make_dex_named(&n1, "Landroid/os/Other$Stub;");
     uint8_t *second = make_dex_named(&n2, "Landroid/os/IFoo$Stub;");
-    size_t n = n1 + n2;
+    assert(n1 == n2);
+    /* Leave room for the two extra header words before the string IDs.
+     * All table and data offsets are relative to the whole container. */
+    size_t stride = n1 + 8, n = 2 * stride;
     uint8_t *box = calloc(1, n);
     assert(box);
-    memcpy(box, first, n1);
-    memcpy(box + n1, second, n2);
-    shift_dex_offsets(box + n1, n1);
-    for (size_t off = 0; off < n; off += n1) {
+    for (size_t off = 0; off < n; off += stride) {
+        uint8_t *dex = off == 0 ? first : second;
+        shift_dex_offsets(dex, off + 8);
+        memcpy(box + off, dex, 0x70);
+        memcpy(box + off + 0x78, dex + 0x70, n1 - 0x70);
         memcpy(box + off, "dex\n041\0", 8);
         wr32(box + off + 36, 0x78);
-        wr32(box + off + 32, (uint32_t)n1);
+        wr32(box + off + 32, (uint32_t)stride);
+        wr32(box + off + 0x70, (uint32_t)n);
+        wr32(box + off + 0x74, (uint32_t)off);
     }
 
     struct query q;
@@ -161,17 +167,60 @@ static void test_dex041(void) {
     assert(on_dex(box, n, &q) == 1);
     assert(q.state == 1 && q.code == 7);
 
-    /* Invalid file_size must be counted as a bad dex, not a silent break. */
-    uint32_t bad_sizes[] = {0, 0x74, (uint32_t)n + 1};
-    for (size_t i = 0; i < sizeof(bad_sizes) / sizeof(bad_sizes[0]); ++i) {
-        wr32(box + 32, bad_sizes[i]);
-        memset(&q, 0, sizeof(q));
-        snprintf(q.class_desc, sizeof(q.class_desc), "Landroid/os/IFoo$Stub;");
-        snprintf(q.field, sizeof(q.field), "TRANSACTION_FOO");
-        memset(&stats, 0, sizeof(stats));
-        assert(on_dex(box, n, &q) == 0);
-        assert(stats.skipped_bad_dex == 1);
+    /* Check both headers, including the one containing a matching field. */
+    for (size_t off = 0; off < n; off += stride) {
+        uint32_t bad_sizes[] = {0, 0x74, 0x78, (uint32_t)stride - 1,
+                                (uint32_t)stride - 4, (uint32_t)(n - off) + 4};
+        for (size_t i = 0; i < sizeof(bad_sizes) / sizeof(bad_sizes[0]); ++i) {
+            wr32(box + off + 32, bad_sizes[i]);
+            q.state = q.code = 0;
+            memset(&stats, 0, sizeof(stats));
+            assert(on_dex(box, n, &q) == 0);
+            assert(q.state == 0 && q.code == 0);
+            assert(stats.skipped_bad_dex == 1);
+        }
+        wr32(box + off + 32, (uint32_t)stride);
     }
+
+    /* A 041 header is exactly 120 bytes, even when a larger one would fit. */
+    struct dex d;
+    wr32(box + stride + 36, 0x7c);
+    assert(dex_open(&d, box, n, stride) < 0);
+    wr32(box + stride + 36, (uint32_t)stride + 4);
+    assert(dex_open(&d, box, n, stride) < 0);
+    wr32(box + stride + 36, 0x78);
+    wr32(box + stride + 0x70, (uint32_t)n - 4);
+    assert(dex_open(&d, box, n, stride) < 0);
+    wr32(box + stride + 0x70, (uint32_t)n);
+    wr32(box + stride + 0x74, 0);
+    assert(dex_open(&d, box, n, stride) < 0);
+
+    /* An early match must not hide a successor with the right magic but
+     * a header_offset that points back to the first DEX. */
+    struct query early = { .class_desc = "Landroid/os/Other$Stub;", .field = "TRANSACTION_FOO" };
+    memset(&stats, 0, sizeof(stats));
+    assert(on_dex(box, n, &early) == 0);
+    assert(early.state == 0 && stats.skipped_bad_dex == 1);
+    wr32(box + stride + 0x74, (uint32_t)stride);
+    assert(on_dex(box, n, &early) == 1 && early.code == 7);
+
+    /* Drop one byte of final padding. The end of the container can be odd. */
+    --n;
+    wr32(box + 0x70, (uint32_t)n);
+    wr32(box + stride + 0x70, (uint32_t)n);
+    wr32(box + stride + 32, (uint32_t)stride - 1);
+    q.state = q.code = 0;
+    memset(&stats, 0, sizeof(stats));
+    assert(on_dex(box, n, &q) == 1);
+    assert(q.state == 1 && q.code == 7 && stats.skipped_bad_dex == 0);
+
+    /* The next header still has to be aligned even when its magic is present. */
+    size_t unaligned = stride - 1;
+    memmove(box + unaligned, box + stride, 0x78);
+    wr32(box + 32, (uint32_t)unaligned);
+    wr32(box + unaligned + 0x74, (uint32_t)unaligned);
+    wr32(box + unaligned + 32, (uint32_t)(n - unaligned));
+    assert(dex_open(&d, box, n, 0) < 0);
 
     free(box);
     free(first);
@@ -243,22 +292,27 @@ static void test_dex_edge_cases(void) {
     int32_t code = 0;
     struct dex d;
 
-    /* VALUE_BYTE/VALUE_SHORT/VALUE_INT, 1–3 bytes, all sign-extended. */
-    struct { uint8_t h, b[3]; size_t len; int32_t want; } cases[] = {
-        {0x00, {0xff, 0, 0}, 1, -1},                 /* VALUE_BYTE   -1 */
-        {0x22, {0xff, 0xff, 0}, 2, -1},              /* VALUE_SHORT  -1 */
-        {0x04, {0xff, 0, 0}, 1, -1},                 /* VALUE_INT(1) -1 */
-        {0x24, {0, 0x80, 0}, 2, -32768},             /* VALUE_INT(2) */
-        {0x44, {0xff, 0xff, 0xff}, 3, -1},           /* VALUE_INT(3) -1 */
+    /* Sign extension must happen before checking the AIDL code range. */
+    const struct { uint8_t h; uint32_t value; int result; } cases[] = {
+        {0x00, 0x7f, R_FOUND}, {0x22, 0x7fff, R_FOUND},
+        {0x04, 1, R_FOUND}, {0x24, 0x80, R_FOUND},
+        {0x44, 0x8000, R_FOUND}, {0x64, 0x00ffffff, R_FOUND},
+        {0x00, 0xff, R_NO_FIELD}, {0x22, 0xffff, R_NO_FIELD},
+        {0x04, 0xff, R_NO_FIELD}, {0x24, 0x8000, R_NO_FIELD},
+        {0x44, 0xffffff, R_NO_FIELD}, {0x64, 0xffffffff, R_NO_FIELD},
+        {0x04, 0, R_NO_FIELD}, {0x64, 0x01000000, R_NO_FIELD},
+        {0x20, 1, R_BAD}, /* two-byte VALUE_BYTE */
+        {0x42, 1, R_BAD}, /* three-byte VALUE_SHORT */
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         uint8_t *dex = make_dex(&n);
         dex[0xe0] = 1;
         dex[0xe1] = cases[i].h;
-        memcpy(dex + 0xe2, cases[i].b, cases[i].len);
+        wr32(dex + 0xe2, cases[i].value);
+        code = -1;
         assert(dex_open(&d, dex, n, 0) == 0);
-        assert(dex_lookup(&d, cls, "TRANSACTION_FOO", &code, 0) == R_FOUND);
-        assert(code == cases[i].want);
+        assert(dex_lookup(&d, cls, "TRANSACTION_FOO", &code, 0) == cases[i].result);
+        assert(code == (cases[i].result == R_FOUND ? (int32_t)cases[i].value : -1));
         free(dex);
     }
 
@@ -484,6 +538,43 @@ static void test_truncated_exit7(void) {
     assert(cf_main(6, argv) == 7);
     assert(stats.skipped_bad_dex == 1);
     unlink(path);
+
+    /* A readable file shorter than the minimum ZIP header makes an
+     * otherwise definitive missing-field result inconclusive. */
+    char valid[256];
+    size_t dn;
+    uint8_t *dex = make_dex(&dn);
+    write_temp(dex, dn, valid, sizeof(valid));
+    free(dex);
+    const size_t sizes[] = {0, 10, 21};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        write_temp(junk, sizes[i], path, sizeof(path));
+        char *both[] = {"codefetcher", "-j", valid, "-j", path, "-d", "android.os.IFoo", "BAR"};
+        assert(cf_main(8, both) == 7);
+        assert(stats.skipped_bad_dex == 1 && stats.skipped_unreadable == 0);
+        unlink(path);
+    }
+    unlink(valid);
+}
+
+static void test_out_of_range_codes(void) {
+    char invalid[256], valid[256];
+    size_t dn;
+    uint8_t *dex = make_dex(&dn);
+    write_temp(dex, dn, valid, sizeof(valid));
+    const uint32_t codes[] = {0, 0xffffffff, 0x01000000};
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); ++i) {
+        wr32(dex + 0xe2, codes[i]);
+        write_temp(dex, dn, invalid, sizeof(invalid));
+        char *one[] = {"codefetcher", "-j", invalid, "-d", "android.os.IFoo", "FOO"};
+        assert(cf_main(6, one) == 6);
+        char *both[] = {"codefetcher", "-j", invalid, "-j", valid, "-d", "android.os.IFoo", "FOO"};
+        assert(cf_main(8, both) == 0);
+        assert(stats.dex_seen == 2);
+        unlink(invalid);
+    }
+    unlink(valid);
+    free(dex);
 }
 
 static DIR *mock_opendir_fail(const char *path) {
@@ -1278,15 +1369,58 @@ static int mock_open(const char *path, int flags) {
     return -1;
 }
 
-/* Real timer/signal path (the mock only simulates EINTR + timed_out). */
+static int64_t monotonic_us(void) {
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
+/* A parent can leave SIGALRM blocked across exec. The timer must still
+ * interrupt a blocking syscall and restore just the alarm's mask bit. */
 static void test_real_alarm(void) {
-    timeout_arm();
-    struct timespec req = {3, 200000000}, rem;
-    /* SIGALRM interrupts nanosleep; sleep off the remaining time. */
-    while (nanosleep(&req, &rem) < 0 && errno == EINTR) req = rem;
+    sigset_t alarms, other, original, current;
+    sigemptyset(&alarms);
+    sigaddset(&alarms, SIGALRM);
+    assert(sigprocmask(SIG_BLOCK, &alarms, &original) == 0);
+    struct timeout_state saved;
+    struct itimerval timer;
+    int64_t start = monotonic_us();
+    assert(timeout_arm(&saved) == 0);
+    assert(getitimer(ITIMER_REAL, &timer) == 0);
+    int64_t elapsed = monotonic_us() - start;
+    int64_t remaining = (int64_t)timer.it_value.tv_sec * 1000000 + timer.it_value.tv_usec;
+    /* Allow time spent between calls and rounding to whole microseconds. */
+    assert(remaining <= 3000000 && remaining + elapsed >= 3000000 - 2);
+    assert(timer.it_interval.tv_sec == 0 && timer.it_interval.tv_usec == 100000);
+    assert(sigprocmask(SIG_BLOCK, NULL, &current) == 0);
+    assert(sigismember(&current, SIGALRM) == 0);
+
+    /* Replacing the entire mask on disarm would undo this unrelated change. */
+    sigemptyset(&other);
+    sigaddset(&other, SIGUSR1);
+    assert(sigprocmask(SIG_BLOCK, &other, NULL) == 0);
+    struct timespec req = {5, 0}, rem;
+    while (!timed_out && nanosleep(&req, &rem) < 0 && errno == EINTR) req = rem;
     assert(timed_out == 1);
-    timeout_disarm();
+    timeout_disarm(&saved);
     assert(armed == 0);
+    assert(getitimer(ITIMER_REAL, &timer) == 0);
+    assert(timer.it_value.tv_sec == 0 && timer.it_value.tv_usec == 0);
+    assert(timer.it_interval.tv_sec == 0 && timer.it_interval.tv_usec == 0);
+    struct sigaction restored;
+    assert(sigaction(SIGALRM, NULL, &restored) == 0);
+    assert(restored.sa_handler == saved.action.sa_handler);
+    assert(sigprocmask(SIG_BLOCK, NULL, &current) == 0);
+    assert(sigismember(&current, SIGALRM) == 1);
+    assert(sigismember(&current, SIGUSR1) == 1);
+    if (!sigismember(&original, SIGUSR1)) assert(sigprocmask(SIG_UNBLOCK, &other, NULL) == 0);
+    if (!sigismember(&original, SIGALRM)) {
+        assert(sigprocmask(SIG_UNBLOCK, &alarms, NULL) == 0);
+        assert(timeout_arm(&saved) == 0);
+        timeout_disarm(&saved);
+        assert(sigprocmask(SIG_BLOCK, NULL, &current) == 0);
+        assert(sigismember(&current, SIGALRM) == 0);
+    }
     timed_out = 0;  /* do not affect later mock tests */
 }
 
@@ -1426,6 +1560,7 @@ int main(void) {
     test_bad_dex_stats();
     test_fuzz_sweep();
     test_truncated_exit7();
+    test_out_of_range_codes();
     test_skipped_dirs_exit7();
     test_unreadable_only_exit();
     test_deflated_zip();
